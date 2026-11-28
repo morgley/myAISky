@@ -14,11 +14,16 @@ myAISky - AI Weather & Agent Monitoring Dashboard (백엔드)
     .env                       인증키 등 비밀 값 (프로젝트 루트, git 제외)
 
 환경 변수 (선택):
-    KMA_SERVICE_KEY  공공데이터포털 '기상청_단기예보 조회서비스' 인증키(Decoding 키).
-                     없으면 키가 필요 없는 Open-Meteo API로 자동 대체됩니다.
+    KMA_SERVICE_KEY  기상청 단기예보 조회서비스 인증키 (필수)
+                       - 공공데이터포털(apis.data.go.kr): 일반 인증키(Decoding) → serviceKey 로 전송
+                       - 기상청 API허브(apihub.kma.go.kr): authKey → authKey 로 전송
+    KMA_ENDPOINT     서비스 URL (기본: 공공데이터포털 VilageFcstInfoService_2.0)
     MYAISKY_LOCATION 표시할 지역 이름 (기본: 서울)
-    MYAISKY_LAT / MYAISKY_LON   위도/경도 (기본: 서울시청)
     MYAISKY_NX / MYAISKY_NY     기상청 격자 좌표 (기본: 55 / 127, 서울)
+
+데이터 소스: Korea Meteorological Administration (KMA) 단기예보 조회서비스
+    getUltraSrtNcst  초단기실황 - 기온(T1H)·습도(REH)·풍속(WSD)·강수형태(PTY)
+    getUltraSrtFcst  초단기예보 - 하늘상태(SKY), 향후 6시간 기온(T1H) 추이
     MYAISKY_DB       SQLite 파일 경로 (기본: backend/weather_logs.db)
 """
 
@@ -84,9 +89,8 @@ KMA_SERVICE_KEY = os.getenv("KMA_SERVICE_KEY", "").strip()
 KMA_ENDPOINT = os.getenv(
     "KMA_ENDPOINT", "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
 ).strip().rstrip("/")
+KMA_AUTH_PARAM = "authKey" if "apihub.kma.go.kr" in KMA_ENDPOINT else "serviceKey"
 LOCATION_NAME = os.getenv("MYAISKY_LOCATION", "서울")
-LAT = float(os.getenv("MYAISKY_LAT", "37.5665"))
-LON = float(os.getenv("MYAISKY_LON", "126.9780"))
 KMA_NX = int(os.getenv("MYAISKY_NX", "55"))
 KMA_NY = int(os.getenv("MYAISKY_NY", "127"))
 
@@ -95,26 +99,15 @@ DB_PATH = Path(os.getenv("MYAISKY_DB", str(BACKEND_DIR / "weather_logs.db")))
 CACHE_TTL_SECONDS = 300  # 같은 데이터를 5분 동안 재사용 (API 호출량 절약)
 HTTP_TIMEOUT = 5
 
-OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+SOURCE_CODE = "KMA"  # DB/JSON에 저장되는 출처 코드
+SOURCE_NAME = "Korea Meteorological Administration (KMA)"  # 화면·로그 표시용
+TREND_PAST_HOURS = 12  # 기온 추이: 과거 관측(DB 적재분) 시간 수
 
-# 기상청 초단기실황 강수형태(PTY) 코드
-KMA_PTY = {"0": "강수 없음", "1": "비", "2": "비/눈", "3": "눈", "5": "빗방울", "6": "빗방울눈날림", "7": "눈날림"}
+# 기상청 강수형태(PTY) 코드 (초단기)
+KMA_PTY = {"0": "강수 없음", "1": "비", "2": "비/눈", "3": "눈", "4": "소나기", "5": "빗방울", "6": "빗방울눈날림", "7": "눈날림"}
 
 # 기상청 하늘상태(SKY) 코드 - 초단기예보에서만 제공
 KMA_SKY = {"1": "맑음", "3": "구름많음", "4": "흐림"}
-
-# Open-Meteo WMO weather code
-WMO_CODES = {
-    0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림",
-    45: "안개", 48: "서리 안개",
-    51: "약한 이슬비", 53: "이슬비", 55: "강한 이슬비",
-    61: "약한 비", 63: "비", 65: "강한 비",
-    66: "약한 어는 비", 67: "어는 비",
-    71: "약한 눈", 73: "눈", 75: "강한 눈", 77: "싸락눈",
-    80: "약한 소나기", 81: "소나기", 82: "강한 소나기",
-    85: "약한 눈소나기", 86: "강한 눈소나기",
-    95: "뇌우", 96: "우박 동반 뇌우", 99: "강한 우박 동반 뇌우",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +116,7 @@ WMO_CODES = {
 class TrendPoint(BaseModel):
     time: str  # "HH:MM"
     temperature: float
+    kind: str = "obs"  # obs(과거 실황) | now(현재 실황) | fcst(초단기예보)
 
 
 class WeatherResponse(BaseModel):
@@ -131,7 +125,8 @@ class WeatherResponse(BaseModel):
     humidity: Optional[float]
     wind_speed: Optional[float]  # m/s
     condition: str
-    source: str  # "KMA" | "Open-Meteo" | "fallback"
+    source: str  # "KMA" | "fallback"
+    source_name: str = SOURCE_NAME
     observed_at: str
     fetched_at: str
     trend: list[TrendPoint] = []
@@ -176,22 +171,26 @@ def add_log(message: str, level: str = "INFO", agent: str = "WeatherAgent") -> N
 # ---------------------------------------------------------------------------
 # 기상 데이터 수집
 # ---------------------------------------------------------------------------
-def _kma_ncst_base(now: datetime) -> tuple[str, str]:
-    """초단기실황: 매시 정각 자료가 약 40분 이후 제공 → 40분을 빼고 정시로 내림."""
-    t = now - timedelta(minutes=40)
+class KmaNoData(RuntimeError):
+    """resultCode 03 (NO_DATA): 해당 발표시각 자료가 아직 생성되지 않음."""
+
+
+def _kma_ncst_base(now: datetime, hours_back: int = 0) -> tuple[str, str]:
+    """초단기실황: 매시 정시 자료가 10분 이후 생성(활용가이드 기준) → 10분을 빼고 정시로 내림."""
+    t = now - timedelta(minutes=10, hours=hours_back)
     return t.strftime("%Y%m%d"), t.strftime("%H00")
 
 
-def _kma_fcst_base(now: datetime) -> tuple[str, str]:
-    """초단기예보: 매시 30분 발표, 약 45분 이후 제공 → 45분을 빼고 HH30."""
-    t = now - timedelta(minutes=45)
+def _kma_fcst_base(now: datetime, hours_back: int = 0) -> tuple[str, str]:
+    """초단기예보: 매시 30분 발표, 45분 이후 제공 → 45분을 빼고 HH30."""
+    t = now - timedelta(minutes=45, hours=hours_back)
     return t.strftime("%Y%m%d"), t.strftime("%H30")
 
 
 def _kma_request(operation: str, base_date: str, base_time: str, rows: int = 100) -> list[dict]:
-    """기상청 단기예보 조회서비스 공통 호출. 실패 시 serviceKey가 드러나지 않는 메시지로 예외를 던진다."""
+    """기상청 단기예보 조회서비스 공통 호출. 실패 시 인증키가 드러나지 않는 메시지로 예외를 던진다."""
     params = {
-        "serviceKey": KMA_SERVICE_KEY,
+        KMA_AUTH_PARAM: KMA_SERVICE_KEY,
         "pageNo": 1,
         "numOfRows": rows,
         "dataType": "JSON",
@@ -200,8 +199,11 @@ def _kma_request(operation: str, base_date: str, base_time: str, rows: int = 100
         "nx": KMA_NX,
         "ny": KMA_NY,
     }
-    # raise_for_status()는 serviceKey가 담긴 URL을 메시지에 넣으므로 쓰지 않는다 (로그에 키 노출 방지).
-    resp = requests.get(f"{KMA_ENDPOINT}/{operation}", params=params, timeout=HTTP_TIMEOUT)
+    # raise_for_status()는 인증키가 담긴 URL을 메시지에 넣으므로 쓰지 않는다 (로그에 키 노출 방지).
+    try:
+        resp = requests.get(f"{KMA_ENDPOINT}/{operation}", params=params, timeout=HTTP_TIMEOUT)
+    except requests.RequestException as e:
+        raise RuntimeError(f"{operation} 연결 실패 ({type(e).__name__})") from None
     try:
         data = resp.json()
     except ValueError:
@@ -218,45 +220,63 @@ def _kma_request(operation: str, base_date: str, base_time: str, rows: int = 100
     if resp.status_code != 200:
         raise RuntimeError(f"{operation} HTTP {resp.status_code}")
     body = data["response"]
-    if body["header"]["resultCode"] != "00":
+    code = body["header"]["resultCode"]
+    if code == "03":
+        raise KmaNoData(f"{operation} {base_date} {base_time} 자료 없음")
+    if code != "00":
         raise RuntimeError(f"{operation} 오류: {body['header']['resultMsg']}")
     return body["body"]["items"]["item"]
 
 
-def fetch_kma_sky() -> Optional[str]:
-    """초단기예보(getUltraSrtFcst)에서 가장 가까운 시각의 하늘상태(SKY)를 가져온다."""
-    base_date, base_time = _kma_fcst_base(datetime.now(KST))
-    items = [i for i in _kma_request("getUltraSrtFcst", base_date, base_time, rows=60) if i["category"] == "SKY"]
-    if not items:
-        return None
-    first = min(items, key=lambda i: (i["fcstDate"], i["fcstTime"]))
-    return KMA_SKY.get(str(first["fcstValue"]))
+def _kma_request_latest(operation: str, base_fn, rows: int) -> tuple[str, str, list[dict]]:
+    """최신 발표시각을 호출하고, 아직 자료가 없으면(NO_DATA) 한 시간 전 발표분으로 재시도한다."""
+    now = datetime.now(KST)
+    for hours_back in (0, 1):
+        base_date, base_time = base_fn(now, hours_back)
+        try:
+            return base_date, base_time, _kma_request(operation, base_date, base_time, rows)
+        except KmaNoData:
+            if hours_back:
+                raise
+            add_log(f"{operation} {base_time} 발표분 미생성 - 직전 발표분으로 재시도", "WARN")
+    raise AssertionError("unreachable")
+
+
+def fetch_kma_forecast() -> tuple[Optional[str], list[dict]]:
+    """초단기예보(getUltraSrtFcst): 가장 가까운 시각의 하늘상태(SKY)와 향후 6시간 기온(T1H)."""
+    _, _, items = _kma_request_latest("getUltraSrtFcst", _kma_fcst_base, rows=60)
+    sky_items = sorted((i for i in items if i["category"] == "SKY"), key=lambda i: (i["fcstDate"], i["fcstTime"]))
+    sky = KMA_SKY.get(str(sky_items[0]["fcstValue"])) if sky_items else None
+    forecast = [
+        {"time": f"{i['fcstTime'][:2]}:{i['fcstTime'][2:]}", "temperature": float(i["fcstValue"]), "kind": "fcst"}
+        for i in sorted((i for i in items if i["category"] == "T1H"), key=lambda i: (i["fcstDate"], i["fcstTime"]))
+    ]
+    return sky, forecast
 
 
 def fetch_kma_current() -> dict:
-    """기상청 실시간 날씨.
+    """Korea Meteorological Administration (KMA) 실시간 날씨.
 
     - 초단기실황(getUltraSrtNcst): 기온(T1H), 습도(REH), 풍속(WSD), 강수형태(PTY)
-    - 초단기예보(getUltraSrtFcst): 하늘상태(SKY) - 실황에는 맑음/흐림 정보가 없어서 보완
+    - 초단기예보(getUltraSrtFcst): 하늘상태(SKY) + 향후 기온 - 실황에는 맑음/흐림 정보가 없어서 보완
     날씨 상태는 비/눈이 오면 강수형태를, 아니면 하늘상태를 사용한다.
     """
     if not KMA_SERVICE_KEY:
-        raise RuntimeError("KMA_SERVICE_KEY가 설정되지 않았습니다.")
+        raise RuntimeError("KMA_SERVICE_KEY가 설정되지 않았습니다 (.env 확인).")
 
-    base_date, base_time = _kma_ncst_base(datetime.now(KST))
-    values = {i["category"]: i["obsrValue"] for i in _kma_request("getUltraSrtNcst", base_date, base_time)}
+    base_date, base_time, items = _kma_request_latest("getUltraSrtNcst", _kma_ncst_base, rows=10)
+    values = {i["category"]: i["obsrValue"] for i in items}
     if "T1H" not in values:
         raise RuntimeError("getUltraSrtNcst 응답에 기온(T1H)이 없습니다.")
 
+    sky, forecast = None, []
+    try:
+        sky, forecast = fetch_kma_forecast()
+    except Exception as e:  # noqa: BLE001 - 하늘상태/예보는 보조 정보이므로 실패해도 진행
+        add_log(f"초단기예보(getUltraSrtFcst) 조회 실패, 실황만 표시: {e}", "WARN")
+
     pty = str(values.get("PTY", "0"))
-    if pty != "0":
-        condition = KMA_PTY.get(pty, "알 수 없음")
-    else:
-        try:
-            condition = fetch_kma_sky() or "강수 없음"
-        except Exception as e:  # noqa: BLE001 - 하늘상태는 보조 정보이므로 실패해도 진행
-            add_log(f"하늘상태(SKY) 조회 실패, 강수형태로 표시: {e}", "WARN")
-            condition = "강수 없음"
+    condition = KMA_PTY.get(pty, "알 수 없음") if pty != "0" else (sky or "강수 없음")
 
     return {
         "temperature": float(values["T1H"]),
@@ -264,7 +284,8 @@ def fetch_kma_current() -> dict:
         "wind_speed": float(values["WSD"]) if "WSD" in values else None,
         "condition": condition,
         "observed_at": f"{base_date[:4]}-{base_date[4:6]}-{base_date[6:]} {base_time[:2]}:00",
-        "source": "KMA",
+        "source": SOURCE_CODE,
+        "forecast": forecast,
     }
 
 
@@ -283,7 +304,7 @@ def _db() -> sqlite3.Connection:
             condition    TEXT NOT NULL,      -- 날씨 상태
             humidity     REAL,               -- %
             wind_speed   REAL,               -- m/s
-            source       TEXT NOT NULL,      -- KMA | Open-Meteo
+            source       TEXT NOT NULL,      -- KMA (이전 버전 기록에는 Open-Meteo 존재)
             observed_at  TEXT                -- 관측 기준 시각
         )
         """
@@ -324,39 +345,6 @@ def recent_weather_logs(limit: int = 20) -> list[WeatherLogRow]:
     return [WeatherLogRow(**dict(r)) for r in rows]
 
 
-def fetch_open_meteo() -> dict:
-    """Open-Meteo(무료, 인증키 불필요)에서 현재 날씨와 전후 12시간 기온 추이를 가져온다."""
-    params = {
-        "latitude": LAT,
-        "longitude": LON,
-        "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
-        "hourly": "temperature_2m",
-        "past_hours": 12,
-        "forecast_hours": 12,
-        "wind_speed_unit": "ms",
-        "timezone": "Asia/Seoul",
-    }
-    resp = requests.get(OPEN_METEO_URL, params=params, timeout=HTTP_TIMEOUT)
-    resp.raise_for_status()
-    data = resp.json()
-    cur = data["current"]
-    hourly = data.get("hourly", {})
-    trend = [
-        {"time": t[-5:], "temperature": temp}
-        for t, temp in zip(hourly.get("time", []), hourly.get("temperature_2m", []))
-        if temp is not None
-    ]
-    return {
-        "temperature": cur.get("temperature_2m"),
-        "humidity": cur.get("relative_humidity_2m"),
-        "wind_speed": cur.get("wind_speed_10m"),
-        "condition": WMO_CODES.get(cur.get("weather_code"), "알 수 없음"),
-        "observed_at": cur.get("time", "").replace("T", " "),
-        "source": "Open-Meteo",
-        "trend": trend,
-    }
-
-
 def analyze(w: dict) -> str:
     """간단한 규칙 기반 분석 문장 (추후 LLM 에이전트로 교체할 자리)."""
     t, h, ws = w.get("temperature"), w.get("humidity"), w.get("wind_speed")
@@ -380,50 +368,70 @@ def analyze(w: dict) -> str:
     trend = w.get("trend") or []
     if len(trend) >= 2:
         temps = [p["temperature"] for p in trend]
-        parts.append(f"최근 24시간 기온 범위는 {min(temps):.1f}°C ~ {max(temps):.1f}°C입니다.")
+        parts.append(f"최근 관측~6시간 예보 기온 범위는 {min(temps):.1f}°C ~ {max(temps):.1f}°C입니다.")
     return " ".join(parts)
+
+
+def observed_trend(hours: int = TREND_PAST_HOURS) -> list[dict]:
+    """DB에 적재된 KMA 실황에서 관측 시각별 마지막 기온을 뽑아 과거 추이로 사용한다."""
+    since = (datetime.now(KST) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT observed_at, temperature FROM weather_logs"
+            " WHERE id IN (SELECT MAX(id) FROM weather_logs"
+            "              WHERE source = ? AND temperature IS NOT NULL AND observed_at >= ?"
+            "              GROUP BY observed_at)"
+            " ORDER BY observed_at",
+            (SOURCE_CODE, since),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{"time": r["observed_at"][11:16], "temperature": r["temperature"], "kind": "obs"} for r in rows]
 
 
 _cache: dict = {"data": None, "ts": 0.0}
 
 
 def get_current_weather(force: bool = False) -> WeatherResponse:
-    """KMA → Open-Meteo → 가짜 데이터 순으로 시도하여 현재 날씨를 반환한다 (5분 캐시)."""
+    """Korea Meteorological Administration (KMA) API로 현재 날씨를 받아 분석·적재한다 (5분 캐시).
+
+    KMA 호출이 실패하면 출처 'fallback'(데이터 없음)으로 응답하며 DB에는 적재하지 않는다.
+    """
     if not force and _cache["data"] and time.time() - _cache["ts"] < CACHE_TTL_SECONDS:
         return _cache["data"]
 
     weather: Optional[dict] = None
-    trend: list = []
-
-    if KMA_SERVICE_KEY:
-        try:
-            weather = fetch_kma_current()
-            add_log(f"기상청 초단기실황 수신 완료 ({weather['temperature']}°C)", "SUCCESS")
-        except Exception as e:  # noqa: BLE001 - 대시보드는 어떤 실패에도 계속 동작해야 함
-            add_log(f"기상청 API 실패, Open-Meteo로 대체: {e}", "WARN")
-
+    forecast: list = []
     try:
-        om = fetch_open_meteo()
-        trend = om.pop("trend", [])
-        if weather is None:
-            weather = om
-            add_log(f"Open-Meteo 현재 날씨 수신 완료 ({om['temperature']}°C, {om['condition']})", "SUCCESS")
-        else:
-            add_log(f"Open-Meteo 기온 추이 {len(trend)}개 지점 수신", "INFO")
-    except Exception as e:  # noqa: BLE001
-        add_log(f"Open-Meteo 호출 실패: {e}", "ERROR")
+        weather = fetch_kma_current()
+        forecast = weather.pop("forecast", [])
+        add_log(
+            f"{SOURCE_NAME} 초단기실황 수신 완료 ({weather['temperature']}°C, {weather['condition']},"
+            f" 관측 {weather['observed_at'][11:]})",
+            "SUCCESS",
+        )
+        if forecast:
+            add_log(f"{SOURCE_NAME} 초단기예보 기온 {len(forecast)}개 시점 수신", "INFO")
+    except Exception as e:  # noqa: BLE001 - 대시보드는 어떤 실패에도 계속 동작해야 함
+        add_log(f"{SOURCE_NAME} API 호출 실패: {e}", "ERROR")
 
     if weather is None:
-        add_log("모든 외부 API 실패 - 샘플 데이터로 표시합니다.", "WARN")
         weather = {
             "temperature": None, "humidity": None, "wind_speed": None,
             "condition": "데이터 없음", "observed_at": "-", "source": "fallback",
         }
+        trend: list = []
+    else:
+        past = [p for p in observed_trend() if p["time"] != weather["observed_at"][11:16]]
+        now_point = {"time": weather["observed_at"][11:16], "temperature": weather["temperature"], "kind": "now"}
+        trend = past + [now_point] + [p for p in forecast if p["time"] != now_point["time"]]
 
     weather["trend"] = trend
     result = WeatherResponse(
         location=LOCATION_NAME,
         fetched_at=datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+        source_name=SOURCE_NAME if weather["source"] == SOURCE_CODE else "외부 API 응답 없음",
         analysis=analyze(weather),
         **weather,
     )
@@ -432,7 +440,7 @@ def get_current_weather(force: bool = False) -> WeatherResponse:
     if result.source != "fallback":
         try:
             row_id = save_weather_log(result)
-            add_log(f"weather_logs 적재 완료 (#{row_id}, {result.source})", "SUCCESS", "DBAgent")
+            add_log(f"weather_logs 적재 완료 (#{row_id}, 출처: {SOURCE_NAME})", "SUCCESS", "DBAgent")
         except Exception as e:  # noqa: BLE001
             add_log(f"DB 적재 실패: {e}", "ERROR", "DBAgent")
     _cache.update(data=result, ts=time.time())
@@ -455,7 +463,8 @@ def print_run_guide() -> None:
         " DB 기록    http://127.0.0.1:8000/api/weather/logs\n"
         f" DB 파일    {DB_PATH}\n"
         " API 문서   http://127.0.0.1:8000/docs\n"
-        f" 데이터원   {'기상청(KMA) + Open-Meteo' if KMA_SERVICE_KEY else 'Open-Meteo (KMA_SERVICE_KEY 미설정)'}\n"
+        f" 데이터원   {SOURCE_NAME} - nx={KMA_NX}, ny={KMA_NY}"
+        f"{'' if KMA_SERVICE_KEY else '  ※ KMA_SERVICE_KEY 미설정'}\n"
         "===========================================================\n",
         flush=True,
     )
@@ -529,7 +538,7 @@ def api_report() -> ReportResponse:
     fmt = lambda v, unit: "-" if v is None else f"{v}{unit}"  # noqa: E731
     lines = [
         f"[myAISky 기상 리포트] {w.location}",
-        f"- 관측 시각: {w.observed_at} (출처: {w.source})",
+        f"- 관측 시각: {w.observed_at} (출처: {w.source_name})",
         f"- 기온 {fmt(w.temperature, '°C')} / 습도 {fmt(w.humidity, '%')} / 풍속 {fmt(w.wind_speed, 'm/s')}",
         f"- 상태: {w.condition}",
         f"- 분석: {w.analysis}",

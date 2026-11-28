@@ -163,7 +163,7 @@
         <div class="analysis" id="n-analysis">AI 에이전트가 데이터를 분석하고 있습니다…</div>
       </div>
       <div class="card">
-        <h2>온도 트렌드 (전후 12시간)</h2>
+        <h2>온도 트렌드 (과거 12시간 실황 · 향후 6시간 예보)</h2>
         <div id="chart-wrap"><div class="chart-empty">데이터 대기 중</div></div>
       </div>
     </div>
@@ -217,14 +217,14 @@ function renderWeather(w) {
   $("n-pill").className = `pill ${src.cls}`;
   $("n-pill").textContent = src.label;
   $("n-loc").textContent = `📍 ${w.location} · 관측 ${w.observed_at}`;
-  $("n-src").textContent = `데이터 출처: ${src.desc}`;
+  $("n-src").textContent = `데이터 출처: ${w.source === "KMA" ? src.desc : (w.source_name || src.desc)}`;
   $("n-analysis").textContent = w.analysis;
   renderChart(w.trend || []);
 }
 
 const SOURCES = {
-  "KMA":        { cls: "kma",  label: "기상청 실시간", desc: "기상청 초단기실황·초단기예보" },
-  "Open-Meteo": { cls: "alt",  label: "대체 데이터",   desc: "Open-Meteo (기상청 API 응답 실패 시 대체)" },
+  "KMA":        { cls: "kma",  label: "기상청 실시간", desc: "Korea Meteorological Administration (KMA) · 초단기실황(getUltraSrtNcst)" },
+  "Open-Meteo": { cls: "alt",  label: "이전 기록",     desc: "Open-Meteo (이전 버전에서 적재된 기록)" },
   "fallback":   { cls: "none", label: "연결 끊김",     desc: "외부 API 응답 없음" },
 };
 
@@ -252,7 +252,7 @@ async function loadHistory() {
       return `<tr><td>${r.id}</td><td>${esc(r.timestamp)}</td><td>${fmt(r.temperature)}°C</td>
         <td>${weatherLook(r.condition, r.observed_at).icon} ${esc(r.condition)}</td>
         <td>${fmt(r.humidity, 0)}%</td><td>${fmt(r.wind_speed)} m/s</td>
-        <td><span class="pill ${src.cls}">${esc(r.source)}</span></td><td>${esc(r.observed_at || "-")}</td></tr>`;
+        <td><span class="pill ${src.cls}" title="${esc(src.desc)}">${esc(r.source)}</span></td><td>${esc(r.observed_at || "-")}</td></tr>`;
     }).join("") : '<tr class="empty-row"><td colspan="8">아직 적재된 데이터가 없습니다</td></tr>';
   } catch (e) { /* 서버 재시작 중에는 무시 */ }
 }
@@ -267,15 +267,16 @@ function renderChart(points) {
   const y = t => P.t + (max - t) * (H - P.t - P.b) / (max - min);
   const line = points.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.temperature).toFixed(1)}`).join(" ");
   const area = `${line} L${x(points.length - 1)},${H - P.b} L${x(0)},${H - P.b} Z`;
-  const nowIdx = Math.floor(points.length / 2);
+  const found = points.findIndex(p => p.kind === "now");
+  const nowIdx = found >= 0 ? found : Math.floor(points.length / 2);
   let grid = "", labels = "";
   for (let k = 0; k <= 3; k++) {
     const t = min + (max - min) * k / 3, yy = y(t);
     grid += `<line x1="${P.l}" x2="${W - P.r}" y1="${yy}" y2="${yy}" stroke="#EFE9DC"/>`;
     grid += `<text x="${P.l - 6}" y="${yy + 4}" text-anchor="end" font-size="11" fill="#7A7064">${t.toFixed(0)}°</text>`;
   }
-  points.forEach((p, i) => { if (i % 4 === 0) labels += `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#7A7064">${p.time}</text>`; });
-  const dots = points.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.temperature)}" r="${i === nowIdx ? 5 : 2.5}" fill="${i === nowIdx ? "#C9824A" : "#5B8DB8"}"><title>${p.time} ${p.temperature}°C</title></circle>`).join("");
+  points.forEach((p, i) => { if (i % Math.max(1, Math.ceil(points.length / 7)) === 0 || i === nowIdx) labels += `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#7A7064">${p.time}</text>`; });
+  const dots = points.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.temperature)}" r="${i === nowIdx ? 5 : 2.5}" fill="${i === nowIdx ? "#C9824A" : "#5B8DB8"}"><title>${p.time} ${p.temperature}°C${p.kind === "fcst" ? " (예보)" : ""}</title></circle>`).join("");
   wrap.innerHTML = `<svg id="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="온도 트렌드">
     <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5B8DB8" stop-opacity=".28"/><stop offset="1" stop-color="#5B8DB8" stop-opacity="0"/></linearGradient></defs>
     ${grid}<path d="${area}" fill="url(#g)"/><path d="${line}" fill="none" stroke="#5B8DB8" stroke-width="2.5" stroke-linejoin="round"/>
