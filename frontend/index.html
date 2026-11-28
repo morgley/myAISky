@@ -225,6 +225,7 @@ function renderWeather(w) {
 const SOURCES = {
   "KMA":        { cls: "kma",  label: "기상청 실시간", desc: "Korea Meteorological Administration (KMA) · 초단기실황(getUltraSrtNcst)" },
   "Open-Meteo": { cls: "alt",  label: "이전 기록",     desc: "Open-Meteo (이전 버전에서 적재된 기록)" },
+  "cache":      { cls: "alt",  label: "캐시 데이터",   desc: "캐시된 KMA 데이터 (기상청 응답 실패로 마지막 관측 재사용)" },
   "fallback":   { cls: "none", label: "연결 끊김",     desc: "외부 API 응답 없음" },
 };
 
