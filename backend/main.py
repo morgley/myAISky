@@ -1,0 +1,566 @@
+"""
+myAISky - AI Weather & Agent Monitoring Dashboard (백엔드)
+
+실행 (프로젝트 루트에서):
+    pip install -r requirements.txt
+    run.bat                                   # Windows
+    uvicorn backend.main:app --reload         # 직접 실행
+
+구조:
+    backend/main.py            FastAPI 앱 (이 파일)
+    backend/weather_logs.db    SQLite DB (자동 생성, git 제외)
+    frontend/index.html        대시보드
+    frontend/images/           정적 이미지 (/images/... 로 제공)
+    .env                       인증키 등 비밀 값 (프로젝트 루트, git 제외)
+
+환경 변수 (선택):
+    KMA_SERVICE_KEY  공공데이터포털 '기상청_단기예보 조회서비스' 인증키(Decoding 키).
+                     없으면 키가 필요 없는 Open-Meteo API로 자동 대체됩니다.
+    MYAISKY_LOCATION 표시할 지역 이름 (기본: 서울)
+    MYAISKY_LAT / MYAISKY_LON   위도/경도 (기본: 서울시청)
+    MYAISKY_NX / MYAISKY_NY     기상청 격자 좌표 (기본: 55 / 127, 서울)
+    MYAISKY_DB       SQLite 파일 경로 (기본: backend/weather_logs.db)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+import requests
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+# ---------------------------------------------------------------------------
+# 설정
+# ---------------------------------------------------------------------------
+BACKEND_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = BACKEND_DIR.parent
+FRONTEND_DIR = PROJECT_DIR / "frontend"
+IMAGES_DIR = FRONTEND_DIR / "images"
+KST = timezone(timedelta(hours=9))
+
+
+
+def _load_env_file(path: Path) -> None:
+    """.env 로더 (외부 패키지 없이).
+
+    두 가지 형식을 모두 지원:
+      KEY=VALUE                (표준 형식)
+      라벨, 값                  (공공데이터포털 화면을 복사한 형식, 예: '일반 인증키, xxxx')
+    이미 설정된 OS 환경 변수는 덮어쓰지 않는다.
+    """
+    if not path.is_file():
+        return
+    label_map = {"end point": "KMA_ENDPOINT", "endpoint": "KMA_ENDPOINT", "일반 인증키": "KMA_SERVICE_KEY"}
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line and "," not in line.split("=", 1)[0]:
+            key, value = line.split("=", 1)
+        elif "," in line:
+            label, value = line.split(",", 1)
+            key = label_map.get(label.strip().lower())
+            if not key:
+                continue
+        else:
+            continue
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+_load_env_file(PROJECT_DIR / ".env")
+
+KMA_SERVICE_KEY = os.getenv("KMA_SERVICE_KEY", "").strip()
+KMA_ENDPOINT = os.getenv(
+    "KMA_ENDPOINT", "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+).strip().rstrip("/")
+LOCATION_NAME = os.getenv("MYAISKY_LOCATION", "서울")
+LAT = float(os.getenv("MYAISKY_LAT", "37.5665"))
+LON = float(os.getenv("MYAISKY_LON", "126.9780"))
+KMA_NX = int(os.getenv("MYAISKY_NX", "55"))
+KMA_NY = int(os.getenv("MYAISKY_NY", "127"))
+
+DB_PATH = Path(os.getenv("MYAISKY_DB", str(BACKEND_DIR / "weather_logs.db")))
+
+CACHE_TTL_SECONDS = 300  # 같은 데이터를 5분 동안 재사용 (API 호출량 절약)
+HTTP_TIMEOUT = 5
+
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+# 기상청 초단기실황 강수형태(PTY) 코드
+KMA_PTY = {"0": "강수 없음", "1": "비", "2": "비/눈", "3": "눈", "5": "빗방울", "6": "빗방울눈날림", "7": "눈날림"}
+
+# 기상청 하늘상태(SKY) 코드 - 초단기예보에서만 제공
+KMA_SKY = {"1": "맑음", "3": "구름많음", "4": "흐림"}
+
+# Open-Meteo WMO weather code
+WMO_CODES = {
+    0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림",
+    45: "안개", 48: "서리 안개",
+    51: "약한 이슬비", 53: "이슬비", 55: "강한 이슬비",
+    61: "약한 비", 63: "비", 65: "강한 비",
+    66: "약한 어는 비", 67: "어는 비",
+    71: "약한 눈", 73: "눈", 75: "강한 눈", 77: "싸락눈",
+    80: "약한 소나기", 81: "소나기", 82: "강한 소나기",
+    85: "약한 눈소나기", 86: "강한 눈소나기",
+    95: "뇌우", 96: "우박 동반 뇌우", 99: "강한 우박 동반 뇌우",
+}
+
+
+# ---------------------------------------------------------------------------
+# 데이터 모델
+# ---------------------------------------------------------------------------
+class TrendPoint(BaseModel):
+    time: str  # "HH:MM"
+    temperature: float
+
+
+class WeatherResponse(BaseModel):
+    location: str
+    temperature: Optional[float]
+    humidity: Optional[float]
+    wind_speed: Optional[float]  # m/s
+    condition: str
+    source: str  # "KMA" | "Open-Meteo" | "fallback"
+    observed_at: str
+    fetched_at: str
+    trend: list[TrendPoint] = []
+    analysis: str = ""
+
+
+class WeatherLogRow(BaseModel):
+    id: int
+    timestamp: str
+    temperature: Optional[float]
+    condition: str
+    humidity: Optional[float]
+    wind_speed: Optional[float]
+    source: str
+    observed_at: Optional[str]
+
+
+class LogEntry(BaseModel):
+    time: str
+    level: str  # INFO | SUCCESS | WARN | ERROR
+    agent: str
+    message: str
+
+
+class ReportResponse(BaseModel):
+    generated_at: str
+    report: str
+
+
+# ---------------------------------------------------------------------------
+# AI 에이전트 로그 (메모리 저장)
+# ---------------------------------------------------------------------------
+_logs: deque[LogEntry] = deque(maxlen=200)
+
+
+def add_log(message: str, level: str = "INFO", agent: str = "WeatherAgent") -> None:
+    _logs.append(
+        LogEntry(time=datetime.now(KST).strftime("%H:%M:%S"), level=level, agent=agent, message=message)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 기상 데이터 수집
+# ---------------------------------------------------------------------------
+def _kma_ncst_base(now: datetime) -> tuple[str, str]:
+    """초단기실황: 매시 정각 자료가 약 40분 이후 제공 → 40분을 빼고 정시로 내림."""
+    t = now - timedelta(minutes=40)
+    return t.strftime("%Y%m%d"), t.strftime("%H00")
+
+
+def _kma_fcst_base(now: datetime) -> tuple[str, str]:
+    """초단기예보: 매시 30분 발표, 약 45분 이후 제공 → 45분을 빼고 HH30."""
+    t = now - timedelta(minutes=45)
+    return t.strftime("%Y%m%d"), t.strftime("%H30")
+
+
+def _kma_request(operation: str, base_date: str, base_time: str, rows: int = 100) -> list[dict]:
+    """기상청 단기예보 조회서비스 공통 호출. 실패 시 serviceKey가 드러나지 않는 메시지로 예외를 던진다."""
+    params = {
+        "serviceKey": KMA_SERVICE_KEY,
+        "pageNo": 1,
+        "numOfRows": rows,
+        "dataType": "JSON",
+        "base_date": base_date,
+        "base_time": base_time,
+        "nx": KMA_NX,
+        "ny": KMA_NY,
+    }
+    # raise_for_status()는 serviceKey가 담긴 URL을 메시지에 넣으므로 쓰지 않는다 (로그에 키 노출 방지).
+    resp = requests.get(f"{KMA_ENDPOINT}/{operation}", params=params, timeout=HTTP_TIMEOUT)
+    try:
+        data = resp.json()
+    except ValueError:
+        # 인증 오류 등은 dataType=JSON이어도 XML로 오는 경우가 있다.
+        m = re.search(r"<returnAuthMsg>(.*?)</returnAuthMsg>|<resultMsg>(.*?)</resultMsg>", resp.text)
+        reason = next((g for g in m.groups() if g), "") if m else "응답 형식 오류"
+        raise RuntimeError(f"{operation} HTTP {resp.status_code} {reason}") from None
+
+    if "OpenAPI_ServiceResponse" in data:
+        hdr = data["OpenAPI_ServiceResponse"].get("cmmMsgHeader", {})
+        raise RuntimeError(
+            f"{operation} HTTP {resp.status_code} {hdr.get('errMsg', '')} ({hdr.get('returnAuthMsg', '')})"
+        )
+    if resp.status_code != 200:
+        raise RuntimeError(f"{operation} HTTP {resp.status_code}")
+    body = data["response"]
+    if body["header"]["resultCode"] != "00":
+        raise RuntimeError(f"{operation} 오류: {body['header']['resultMsg']}")
+    return body["body"]["items"]["item"]
+
+
+def fetch_kma_sky() -> Optional[str]:
+    """초단기예보(getUltraSrtFcst)에서 가장 가까운 시각의 하늘상태(SKY)를 가져온다."""
+    base_date, base_time = _kma_fcst_base(datetime.now(KST))
+    items = [i for i in _kma_request("getUltraSrtFcst", base_date, base_time, rows=60) if i["category"] == "SKY"]
+    if not items:
+        return None
+    first = min(items, key=lambda i: (i["fcstDate"], i["fcstTime"]))
+    return KMA_SKY.get(str(first["fcstValue"]))
+
+
+def fetch_kma_current() -> dict:
+    """기상청 실시간 날씨.
+
+    - 초단기실황(getUltraSrtNcst): 기온(T1H), 습도(REH), 풍속(WSD), 강수형태(PTY)
+    - 초단기예보(getUltraSrtFcst): 하늘상태(SKY) - 실황에는 맑음/흐림 정보가 없어서 보완
+    날씨 상태는 비/눈이 오면 강수형태를, 아니면 하늘상태를 사용한다.
+    """
+    if not KMA_SERVICE_KEY:
+        raise RuntimeError("KMA_SERVICE_KEY가 설정되지 않았습니다.")
+
+    base_date, base_time = _kma_ncst_base(datetime.now(KST))
+    values = {i["category"]: i["obsrValue"] for i in _kma_request("getUltraSrtNcst", base_date, base_time)}
+    if "T1H" not in values:
+        raise RuntimeError("getUltraSrtNcst 응답에 기온(T1H)이 없습니다.")
+
+    pty = str(values.get("PTY", "0"))
+    if pty != "0":
+        condition = KMA_PTY.get(pty, "알 수 없음")
+    else:
+        try:
+            condition = fetch_kma_sky() or "강수 없음"
+        except Exception as e:  # noqa: BLE001 - 하늘상태는 보조 정보이므로 실패해도 진행
+            add_log(f"하늘상태(SKY) 조회 실패, 강수형태로 표시: {e}", "WARN")
+            condition = "강수 없음"
+
+    return {
+        "temperature": float(values["T1H"]),
+        "humidity": float(values["REH"]) if "REH" in values else None,
+        "wind_speed": float(values["WSD"]) if "WSD" in values else None,
+        "condition": condition,
+        "observed_at": f"{base_date[:4]}-{base_date[4:6]}-{base_date[6:]} {base_time[:2]}:00",
+        "source": "KMA",
+    }
+
+
+# ---------------------------------------------------------------------------
+# SQLite 적재 (weather_logs.db)
+# ---------------------------------------------------------------------------
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weather_logs (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp    TEXT NOT NULL,      -- 수집 시각 (KST, YYYY-MM-DD HH:MM:SS)
+            temperature  REAL,               -- °C
+            condition    TEXT NOT NULL,      -- 날씨 상태
+            humidity     REAL,               -- %
+            wind_speed   REAL,               -- m/s
+            source       TEXT NOT NULL,      -- KMA | Open-Meteo
+            observed_at  TEXT                -- 관측 기준 시각
+        )
+        """
+    )
+    return conn
+
+
+def save_weather_log(w: "WeatherResponse") -> int:
+    """수집한 날씨를 weather_logs 테이블에 INSERT 하고 새 행의 id를 반환한다."""
+    conn = _db()
+    try:
+        with conn:  # 성공 시 commit, 예외 시 rollback
+            cur = conn.execute(
+                "INSERT INTO weather_logs (timestamp, temperature, condition, humidity, wind_speed, source, observed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (w.fetched_at, w.temperature, w.condition, w.humidity, w.wind_speed, w.source, w.observed_at),
+            )
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def get_weather_log(log_id: int) -> Optional[WeatherLogRow]:
+    conn = _db()
+    try:
+        row = conn.execute("SELECT * FROM weather_logs WHERE id = ?", (log_id,)).fetchone()
+    finally:
+        conn.close()
+    return WeatherLogRow(**dict(row)) if row else None
+
+
+def recent_weather_logs(limit: int = 20) -> list[WeatherLogRow]:
+    conn = _db()
+    try:
+        rows = conn.execute("SELECT * FROM weather_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+    return [WeatherLogRow(**dict(r)) for r in rows]
+
+
+def fetch_open_meteo() -> dict:
+    """Open-Meteo(무료, 인증키 불필요)에서 현재 날씨와 전후 12시간 기온 추이를 가져온다."""
+    params = {
+        "latitude": LAT,
+        "longitude": LON,
+        "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+        "hourly": "temperature_2m",
+        "past_hours": 12,
+        "forecast_hours": 12,
+        "wind_speed_unit": "ms",
+        "timezone": "Asia/Seoul",
+    }
+    resp = requests.get(OPEN_METEO_URL, params=params, timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+    cur = data["current"]
+    hourly = data.get("hourly", {})
+    trend = [
+        {"time": t[-5:], "temperature": temp}
+        for t, temp in zip(hourly.get("time", []), hourly.get("temperature_2m", []))
+        if temp is not None
+    ]
+    return {
+        "temperature": cur.get("temperature_2m"),
+        "humidity": cur.get("relative_humidity_2m"),
+        "wind_speed": cur.get("wind_speed_10m"),
+        "condition": WMO_CODES.get(cur.get("weather_code"), "알 수 없음"),
+        "observed_at": cur.get("time", "").replace("T", " "),
+        "source": "Open-Meteo",
+        "trend": trend,
+    }
+
+
+def analyze(w: dict) -> str:
+    """간단한 규칙 기반 분석 문장 (추후 LLM 에이전트로 교체할 자리)."""
+    t, h, ws = w.get("temperature"), w.get("humidity"), w.get("wind_speed")
+    if t is None:
+        return "기상 데이터를 아직 받지 못했습니다."
+    parts = []
+    if t <= 0:
+        parts.append("영하권 추위입니다. 두꺼운 외투를 챙기세요.")
+    elif t < 10:
+        parts.append("쌀쌀한 날씨입니다. 겉옷이 필요해요.")
+    elif t < 23:
+        parts.append("활동하기 좋은 선선한 기온입니다.")
+    elif t < 30:
+        parts.append("따뜻하거나 다소 더운 날씨입니다.")
+    else:
+        parts.append("무더위입니다. 수분 섭취에 신경 쓰세요.")
+    if h is not None:
+        parts.append("습도가 높아 다소 눅눅합니다." if h >= 75 else "공기가 건조합니다." if h <= 30 else "습도는 쾌적한 편입니다.")
+    if ws is not None and ws >= 9:
+        parts.append("바람이 강하게 붑니다.")
+    trend = w.get("trend") or []
+    if len(trend) >= 2:
+        temps = [p["temperature"] for p in trend]
+        parts.append(f"최근 24시간 기온 범위는 {min(temps):.1f}°C ~ {max(temps):.1f}°C입니다.")
+    return " ".join(parts)
+
+
+_cache: dict = {"data": None, "ts": 0.0}
+
+
+def get_current_weather(force: bool = False) -> WeatherResponse:
+    """KMA → Open-Meteo → 가짜 데이터 순으로 시도하여 현재 날씨를 반환한다 (5분 캐시)."""
+    if not force and _cache["data"] and time.time() - _cache["ts"] < CACHE_TTL_SECONDS:
+        return _cache["data"]
+
+    weather: Optional[dict] = None
+    trend: list = []
+
+    if KMA_SERVICE_KEY:
+        try:
+            weather = fetch_kma_current()
+            add_log(f"기상청 초단기실황 수신 완료 ({weather['temperature']}°C)", "SUCCESS")
+        except Exception as e:  # noqa: BLE001 - 대시보드는 어떤 실패에도 계속 동작해야 함
+            add_log(f"기상청 API 실패, Open-Meteo로 대체: {e}", "WARN")
+
+    try:
+        om = fetch_open_meteo()
+        trend = om.pop("trend", [])
+        if weather is None:
+            weather = om
+            add_log(f"Open-Meteo 현재 날씨 수신 완료 ({om['temperature']}°C, {om['condition']})", "SUCCESS")
+        else:
+            add_log(f"Open-Meteo 기온 추이 {len(trend)}개 지점 수신", "INFO")
+    except Exception as e:  # noqa: BLE001
+        add_log(f"Open-Meteo 호출 실패: {e}", "ERROR")
+
+    if weather is None:
+        add_log("모든 외부 API 실패 - 샘플 데이터로 표시합니다.", "WARN")
+        weather = {
+            "temperature": None, "humidity": None, "wind_speed": None,
+            "condition": "데이터 없음", "observed_at": "-", "source": "fallback",
+        }
+
+    weather["trend"] = trend
+    result = WeatherResponse(
+        location=LOCATION_NAME,
+        fetched_at=datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+        analysis=analyze(weather),
+        **weather,
+    )
+    add_log("분석 완료: " + result.analysis[:40] + ("…" if len(result.analysis) > 40 else ""), "INFO", "AnalysisAgent")
+
+    if result.source != "fallback":
+        try:
+            row_id = save_weather_log(result)
+            add_log(f"weather_logs 적재 완료 (#{row_id}, {result.source})", "SUCCESS", "DBAgent")
+        except Exception as e:  # noqa: BLE001
+            add_log(f"DB 적재 실패: {e}", "ERROR", "DBAgent")
+    _cache.update(data=result, ts=time.time())
+    return result
+
+
+# ---------------------------------------------------------------------------
+# FastAPI 앱
+# ---------------------------------------------------------------------------
+def print_run_guide() -> None:
+    print(
+        "\n"
+        "==================== myAISky 실행 안내 ====================\n"
+        " 1) 패키지 설치       pip install -r requirements.txt\n"
+        " 2) 로컬 실행         run.bat  (또는 uvicorn backend.main:app --reload)\n"
+        " 3) 샌드박스/컨테이너 uvicorn backend.main:app --host 0.0.0.0 --port 8000\n"
+        "\n"
+        " 대시보드   http://127.0.0.1:8000/\n"
+        " 날씨 JSON  http://127.0.0.1:8000/api/weather\n"
+        " DB 기록    http://127.0.0.1:8000/api/weather/logs\n"
+        f" DB 파일    {DB_PATH}\n"
+        " API 문서   http://127.0.0.1:8000/docs\n"
+        f" 데이터원   {'기상청(KMA) + Open-Meteo' if KMA_SERVICE_KEY else 'Open-Meteo (KMA_SERVICE_KEY 미설정)'}\n"
+        "===========================================================\n",
+        flush=True,
+    )
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    print_run_guide()
+    _db().close()  # 테이블이 없으면 생성
+    add_log("myAISky 샌드박스 부팅 완료 - 24/7 모니터링 시작", "SUCCESS", "System")
+    yield
+
+
+app = FastAPI(title="myAISky", description="AI Weather & Agent Monitoring Dashboard", lifespan=lifespan)
+
+# 실행 위치(cwd)와 관계없이 frontend/ 를 찾도록 절대 경로로 마운트
+#   frontend/images/sky.jpg -> /images/sky.jpg
+#   frontend/<기타 파일>     -> /static/<기타 파일>  (CSS/JS를 분리할 때 사용)
+app.mount("/images", StaticFiles(directory=IMAGES_DIR), name="images")
+app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def dashboard() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/weather", response_model=WeatherResponse)
+def api_weather() -> WeatherResponse:
+    return get_current_weather()
+
+
+# --- SQLite 적재 허브 ------------------------------------------------------
+# /api/weather, /api/sync 로 새 데이터를 받아올 때마다 자동 적재되며,
+# 아래 엔드포인트로 직접 적재/조회할 수도 있다.
+@app.get("/api/weather/logs", response_model=list[WeatherLogRow])
+def api_weather_logs(limit: int = Query(20, ge=1, le=500)) -> list[WeatherLogRow]:
+    """weather_logs 테이블의 최근 기록 (최신순)."""
+    return recent_weather_logs(limit)
+
+
+@app.get("/api/weather/logs/{log_id}", response_model=WeatherLogRow)
+def api_weather_log(log_id: int) -> WeatherLogRow:
+    row = get_weather_log(log_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"weather_logs #{log_id} 없음")
+    return row
+
+
+@app.post("/api/weather/logs", response_model=WeatherLogRow, status_code=201)
+def api_weather_logs_ingest() -> WeatherLogRow:
+    """기상 데이터를 즉시 새로 받아와 적재하고, 적재된 행을 반환한다."""
+    add_log("수동 DB 적재 요청 수신", "INFO", "ControlPanel")
+    get_current_weather(force=True)
+    rows = recent_weather_logs(1)
+    if not rows or rows[0].timestamp != _cache["data"].fetched_at:
+        raise HTTPException(status_code=502, detail="외부 기상 API에서 데이터를 받지 못해 적재하지 않았습니다.")
+    return rows[0]
+
+
+@app.post("/api/sync", response_model=WeatherResponse)
+def api_sync() -> WeatherResponse:
+    """수동 제어 패널: 캐시를 무시하고 즉시 재수집."""
+    add_log("수동 데이터 동기화 요청 수신", "INFO", "ControlPanel")
+    return get_current_weather(force=True)
+
+
+@app.post("/api/report", response_model=ReportResponse)
+def api_report() -> ReportResponse:
+    w = get_current_weather()
+    fmt = lambda v, unit: "-" if v is None else f"{v}{unit}"  # noqa: E731
+    lines = [
+        f"[myAISky 기상 리포트] {w.location}",
+        f"- 관측 시각: {w.observed_at} (출처: {w.source})",
+        f"- 기온 {fmt(w.temperature, '°C')} / 습도 {fmt(w.humidity, '%')} / 풍속 {fmt(w.wind_speed, 'm/s')}",
+        f"- 상태: {w.condition}",
+        f"- 분석: {w.analysis}",
+    ]
+    add_log("기상 리포트 생성 완료", "SUCCESS", "ReportAgent")
+    return ReportResponse(generated_at=datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"), report="\n".join(lines))
+
+
+@app.get("/api/logs", response_model=list[LogEntry])
+def api_logs(limit: int = 50) -> list[LogEntry]:
+    return list(_logs)[-limit:]
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok", "time": datetime.now(KST).isoformat()}
+
+
+if __name__ == "__main__":
+    import asyncio
+    import sys
+
+    import uvicorn
+
+    host = os.getenv("MYAISKY_HOST", "127.0.0.1")
+    port = int(os.getenv("MYAISKY_PORT", "8000"))
+
+    if sys.platform == "win32":
+        # 일부 Windows Python 빌드(예: 앱 번들 Python)에서는 기본 Proactor 루프가
+        # 연결 수락 시 WinError 10014를 일으키므로 Selector 루프로 실행한다.
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        asyncio.run(uvicorn.Server(uvicorn.Config(app, host=host, port=port)).serve())
+    else:
+        uvicorn.run("backend.main:app", host=host, port=port, reload=True)

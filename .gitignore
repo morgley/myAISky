@@ -6,6 +6,12 @@ venv/
 
 # Env / secrets
 .env
+.env.*
+!.env.example
+
+# Local data (SQLite)
+*.db
+*.db-journal
 
 # OS / editor
 Thumbs.db

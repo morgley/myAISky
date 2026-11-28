@@ -1,0 +1,2 @@
+# Windows 배치 파일은 항상 CRLF (LF면 cmd가 오작동할 수 있음)
+*.bat text eol=crlf
